@@ -1,0 +1,12 @@
+[Unit]
+Description=A milter that saves a copy of authenticated outgoing mail into the sender's Sent mailbox
+After=dovecot.service
+
+[Service]
+Type=forking
+PIDFile=/var/run/miltersent.pid
+ExecStart=@CMAKE_INSTALL_PREFIX@/bin/miltersent -d -p /var/run/miltersent.pid -u miltersent -g miltersent -m 002 -s /var/spool/postfix/miltersent/miltersent
+ExecReload=/bin/kill -HUP $MAINPID
+
+[Install]
+WantedBy=multi-user.target
