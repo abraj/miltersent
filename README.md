@@ -2,17 +2,18 @@
 
 `miltersent` is a Postfix milter that transparently creates a copy of every
 **successfully submitted, authenticated** outgoing e-mail in the sender's
-**Sent** mailbox — without changing the normal SMTP relay behaviour.
+**Sent** mailbox — without changing Postfix's normal mail-handling behaviour.
 
-It is designed to sit *after* [`milterfrom`](https://github.com/magcks/milterfrom)
+It is designed to sit *after* [`milterfrom`](https://github.com/mvonbuelow/milterfrom)
 in the milter chain:
 
 1. An SMTP client connects to `smtp.example.com:465`, authenticates using Dovecot
    SASL, and submits a message.
-2. `milterfrom` first verifies that the authenticated user is allowed to send as
-   the specified `MAIL FROM` address. If this fails, the transaction is rejected
-   immediately and `miltersent` is **never invoked**.
-3. If validation succeeds, `miltersent` receives the complete message,
+2. `milterfrom` first compares the envelope sender (`MAIL FROM`) with the sender
+   specified in the message's `From:` header. If they don't match for the
+   authenticated user, the transaction is rejected immediately and `miltersent`
+   is **never invoked**.
+3. If the sender check passes, `miltersent` receives the complete message,
    reconstructs the original RFC 5322 e-mail, and invokes:
 
    ```
@@ -20,10 +21,12 @@ in the milter chain:
    ```
 
    to perform an additional **local** delivery into that user's Sent mailbox.
-4. This delivery is completely independent of the normal Postfix relay path.
+4. This delivery is completely independent of Postfix's normal mail flow.
    After `miltersent` finishes — **even if the local delivery fails** — it always
-   returns `SMFIS_ACCEPT`, so Postfix continues queuing and relaying the original
-   message (e.g. to AWS SES) exactly as it would have without the milter.
+   returns `SMFIS_ACCEPT`, so Postfix continues queuing and delivering the
+   original message exactly as it would have without the milter (whether that
+   means relaying it onward, e.g. to a smarthost like AWS SES, or delivering it
+   directly to the recipient).
 
 `miltersent` is a purely passive observer: it does not modify the message, alter
 recipients, or interfere with the primary mail delivery pipeline.
@@ -36,9 +39,9 @@ recipients, or interfere with the primary mail delivery pipeline.
 ## Build and install (Ubuntu)
 
 > **Note:** libmilter is Linux-only in practice. Even though the sources may be
-> edited on a Mac, they must be **compiled on the Ubuntu machine** (or an Ubuntu
-> container / VM). The full command list is in
-> [`Compile commands (Ubuntu)`](#compile-commands-ubuntu) below.
+> edited on a non-Linux machine (e.g. macOS or Windows), they must be
+> **compiled on the Ubuntu machine** (or an Ubuntu container / VM). The full
+> command list is in [`Compile commands (Ubuntu)`](#compile-commands-ubuntu) below.
 
 ```bash
 mkdir build
@@ -57,15 +60,15 @@ cmake -DWITH_SYSTEMD=ON -DCMAKE_INSTALL_PREFIX=/tmp/your/path ..
 
 ## Compile commands (Ubuntu)
 
-Run **all** of these on the Ubuntu host (not the Mac):
+Run **all** of these on a Ubuntu machine:
 
 ```bash
 # 1. Install build + runtime dependencies
 sudo apt-get update
 sudo apt-get install -y git cmake make gcc libmilter-dev dovecot-core
 
-# 2. Get the sources (or copy them over from the Mac)
-git clone https://github.com/<you>/miltersent.git
+# 2. Get the sources (or copy them over from wherever you edited them)
+git clone https://github.com/abraj/miltersent.git
 cd miltersent
 
 # 3. Configure and build with CMake
@@ -110,17 +113,31 @@ Configure Postfix to use the milter. `miltersent` should come **after**
 
 ```bash
 sudo postconf -e "smtpd_milters = unix:/milterfrom/milterfrom, unix:/miltersent/miltersent"
+sudo postconf -e "non_smtpd_milters = unix:/milterfrom/milterfrom"
 ```
 
 (Adjust the socket paths to whatever you actually use. The `unix:/miltersent/...`
 prefix is relative to `/var/spool/postfix`.)
 
+> **Note:** `smtpd_milters` covers mail received over SMTP (including
+> authenticated submission), while `non_smtpd_milters` covers mail injected
+> locally via the `sendmail` command / `pickup` (cron, scripts, etc.).
+> `miltersent` only ever acts on **SASL-authenticated** messages, which never
+> arrive over the non-SMTP path, so it is intentionally left out of
+> `non_smtpd_milters` — only `milterfrom` is listed there (to keep its
+> anti-spoofing check active for locally-injected mail).
+
 Because the Sent copy only makes sense for authenticated *submission* clients,
-put the milter on the submission/smtps service in `master.cf` rather than on the
-inbound `smtpd`, e.g.:
+put the milter on the submission service(s) your clients use in `master.cf`
+rather than on the inbound `smtpd`:
+
+* `submission` — port 587 (STARTTLS)
+* `submissions` — port 465 (implicit TLS, formerly known as `smtps`)
+
+Add it to whichever one(s) you run, e.g.:
 
 ```
-smtps     inet  n       -       y       -       -       smtpd
+submissions     inet  n       -       y       -       -       smtpd
   -o smtpd_milters=unix:/milterfrom/milterfrom,unix:/miltersent/miltersent
 ```
 
@@ -128,8 +145,8 @@ Start everything:
 
 ```bash
 sudo systemctl enable miltersent
-sudo service miltersent start
-sudo service postfix restart
+sudo systemctl start miltersent
+sudo systemctl restart postfix
 ```
 
 ## Run
@@ -165,7 +182,5 @@ miltersent -u miltersent -g miltersent -m 002 -d \
   the body streamed verbatim, giving `dovecot-lda` a faithful RFC 5322 message.
 * The message is piped to `dovecot-lda -d <user> -m Sent` in a forked child.
 * The SMTP result is **always** `SMFIS_ACCEPT`; delivery failures are only
-  logged (to the `mail` syslog facility) and never affect relaying.
-
-## License
-Licensed under the 3-Clause BSD License.
+  logged (to the `mail` syslog facility) and never affect the original message's
+  delivery.
